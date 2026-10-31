@@ -11,6 +11,7 @@
 
 #include "rack.hpp"
 #include "plugin.hpp"
+#include "SoftSat.h"
 #include <cmath>
 #include <algorithm>
 #include <vector>
@@ -110,8 +111,9 @@ struct TriDelay : Module {
 
     float tapDelay[3] = {0.f, 0.f, 0.f};
     float tapPan[3] = {0.f, 0.f, 0.f};
-    float lastOutputL[3] = {0.f, 0.f, 0.f};
-    float lastOutputR[3] = {0.f, 0.f, 0.f};
+    // Tap saturators (SoftSat keeps the previous input; this used to store
+    // the previous output, which ADAA must not use).
+    SoftSat satL[3], satR[3];
 
     // Delay buffer for stereo (left and right) as dynamic arrays
     std::vector<float> buffer[2];  // Two vectors for left and right audio channels
@@ -409,7 +411,7 @@ struct TriDelay : Module {
         // Rewind that state rather than letting it sit.
         if (!std::isfinite(outputValueL) || !std::isfinite(outputValueR)) {
             outputValueL = outputValueR = 0.f;
-            for (int t = 0; t < 3; ++t) { lastOutputL[t] = 0.f; lastOutputR[t] = 0.f; }
+            for (int t = 0; t < 3; ++t) { satL[t].reset(); satR[t].reset(); }
             envPeakL = envPeakR = envPeakWetL = envPeakWetR = 0.f;
             filteredEnvelopeL = filteredEnvelopeR = 0.f;
             filteredEnvelopeWetL = filteredEnvelopeWetR = 0.f;
@@ -447,15 +449,9 @@ struct TriDelay : Module {
         float panRight = polySin(M_PI_2 * scaledPan);
 
         // Apply ADAA
-        float maxHeadRoom = 1.31f * 5.f; //exceeding this number results in strange wavefolding due to the polytanh bad fit beyond this point
-        delayedSampleL = clamp(delayedSampleL, -maxHeadRoom, maxHeadRoom);
-        delayedSampleR = clamp(delayedSampleR, -maxHeadRoom, maxHeadRoom);
-        delayedSampleL = applyADAA(delayedSampleL/5.f, lastOutputL[tapIndex], sampleRate); //max is 2x5V
-        delayedSampleR = applyADAA(delayedSampleR/5.f, lastOutputR[tapIndex], sampleRate);
-        lastOutputL[tapIndex] = delayedSampleL;
-        lastOutputR[tapIndex] = delayedSampleR; 
-        delayedSampleL *= 5.f; 
-        delayedSampleR *= 5.f; 
+        // Soft saturation on 5 V units: unity at small signal, ceiling 5.6 V.
+        delayedSampleL = satL[tapIndex].process(delayedSampleL * 0.2f) * 5.f;
+        delayedSampleR = satR[tapIndex].process(delayedSampleR * 0.2f) * 5.f;
 
         // Accumulate feedback contributions instead of writing to buffer
         feedbackL += feedback * (delayedSampleL * panLeft + delayedSampleR * (1.0f - panRight));
@@ -490,25 +486,6 @@ struct TriDelay : Module {
         float L3 = ((fraction) * (fraction - 1.0f) * (fraction - 2.0f)) / 6.0f;
     
         return L0 * y0 + L1 * y1 + L2 * y2 + L3 * y3;
-    }
-    
-    float applyADAA(float input, float lastInput, float sampleRate) {
-        float delta = input - lastInput;
-        if (fabs(delta) > 1e-6) {
-            return (antiderivative(input) - antiderivative(lastInput)) / delta;
-        } else {
-            return polyTanh(input);
-        }
-    }
-
-    float antiderivative(float x) {
-        float x2 = x * x;
-        return x2 * (0.5f - x2 * (1.0f/12.0f - x2 * (1.0f/45.0f - 17.0f/2520.0f * x2)));
-    }
-    
-    float polyTanh(float x) {
-        float x2 = x * x;
-        return x - x * x2 * (1.0f/3.0f - x2 * (2.0f/15.0f - 17.0f/315.0f * x2));
     }
     
     float polySin(float x) {

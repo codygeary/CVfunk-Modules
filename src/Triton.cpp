@@ -10,6 +10,7 @@
 ////////////////////////////////////////////////////////////
 
 #include "rack.hpp"
+#include "SoftSat.h"
 #include "plugin.hpp"
 using namespace rack;
 #include <cmath>
@@ -22,33 +23,6 @@ struct OnePole {
     float z = 0.f;
     float process(float in, float coeff) { z += coeff*(in-z); return z; }
     void reset() { z = 0.f; }
-};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// ADAA tanh - exact Node.cpp chain
-// ─────────────────────────────────────────────────────────────────────────────
-struct ADAADrive {
-    float lastInput = 0.f;
-    static float polyTanh(float x) {
-        float x2=x*x;
-        return x - x*x2*(1.f/3.f - x2*(2.f/15.f - 17.f/315.f*x2));
-    }
-    static float antiderivative(float x) {
-        float x2=x*x;
-        return 0.5f*x2-(1.f/12.f)*x2*x2+(1.f/45.f)*x2*x2*x2-(17.f/2520.f)*x2*x2*x2*x2;
-    }
-    static float applyADAA(float input, float last) {
-        float d=input-last;
-        return fabsf(d)>1e-6f ? (antiderivative(input)-antiderivative(last))/d : polyTanh(input);
-    }
-    float process(float inV, float driveGain) {
-        float sig  = clamp(inV*driveGain, -13.14f, 13.14f);
-        float norm = sig/10.f;
-        float out  = applyADAA(norm, lastInput);
-        lastInput  = norm;
-        return clamp(out*6.9f, -10.f, 10.f);
-    }
-    void reset() { lastInput=0.f; }
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -153,7 +127,7 @@ struct Triton : Module {
         FilterTritonSIMD filtersA, filtersB;
         DCBlocker    dcBlockL, dcBlockR;
         NyquistCap   nyqCapL,  nyqCapR;
-        ADAADrive    driveL,   driveR;
+        SoftSatDrive driveL,   driveR;    // see SoftSat.h
 
         // Envelope followers - tap L channel bands
         EnvFollower  envLow, envMid, envHigh;

@@ -19,6 +19,18 @@
 
 static constexpr int GLASS_BOWLS    = 37;
 static constexpr int GLASS_MAX_POLY = 16;
+
+// Output stage: the saturator, then GLASS_OUT_GAIN, then the GLASS_OUT_CLAMP_V
+// clamp. The saturator is set so its ceiling lands at GLASS_OUT_CEILING_V after
+// the gain, under the clamp. Small-signal gain is unchanged.
+static constexpr float GLASS_OUT_GAIN      = 1.9f;
+static constexpr float GLASS_OUT_CEILING_V = 11.5f;
+static constexpr float GLASS_OUT_CLAMP_V   = 12.f;
+// VOLUME is gain = knob * GLASS_VOLUME_SCALE. The knob used to stop at 1 (4x);
+// it now runs to GLASS_VOLUME_MAX (8x, +6 dB), so a saved value still means
+// the same gain and older patches play exactly as before.
+static constexpr float GLASS_VOLUME_SCALE  = 4.f;
+static constexpr float GLASS_VOLUME_MAX    = 2.f;
 // Poly out by note: one channel per note name.  MetaModule caps poly cables
 // at 4 channels, so there the mode is compiled out and the buffers shrink to one.
 #ifdef METAMODULE
@@ -327,7 +339,8 @@ struct Glass : Module {
         configParam(ROOT_PARAM,  -2.f,  2.f,  0.f,   "Root (semitone)", " oct");
         configParam(FM_PARAM,    -1.f,  1.f,  0.f,   "FM (continuous)");
         configParam(FM_ATT,      -2.f,  2.f,  0.f,   "FM Att.");
-        configParam(VOLUME_PARAM, 0.f,  1.f,  0.5f,  "Volume");
+        // Default stays 0.5 (2x), as before; the knob shows the gain.
+        configParam(VOLUME_PARAM, 0.f,  GLASS_VOLUME_MAX, 0.5f, "Volume", "x", 0.f, GLASS_VOLUME_SCALE);
         configParam(VOLUME_ATT,  -2.f,  2.f,  0.f,   "Volume Att.");
 
         configInput(VOCT_INPUT,      "V/Oct (polyphonic)");
@@ -359,6 +372,15 @@ struct Glass : Module {
         envFollower.setCoeff(sqrtf(150.f * 5000.f) / 48000.f, 0.4f, 48000.f);
         for (int ch = 0; ch < GLASS_PITCH_CLASSES; ++ch)
             polyEnvFollower[ch].setCoeff(sqrtf(150.f * 5000.f) / 48000.f, 0.4f, 48000.f);
+        // The saturators' ceiling, after the output gain, sits under the
+        // output clamp, so even the loudest chord meets a soft curve rather
+        // than the clamp.
+        mixSaturatorL.setCeiling(GLASS_OUT_CEILING_V / GLASS_OUT_GAIN);
+        mixSaturatorR.setCeiling(GLASS_OUT_CEILING_V / GLASS_OUT_GAIN);
+        for (int ch = 0; ch < GLASS_PITCH_CLASSES; ++ch) {
+            polySaturatorL[ch].setCeiling(GLASS_OUT_CEILING_V / GLASS_OUT_GAIN);
+            polySaturatorR[ch].setCeiling(GLASS_OUT_CEILING_V / GLASS_OUT_GAIN);
+        }
     }
 
     void onSampleRateChange() override {
@@ -500,7 +522,7 @@ struct Glass : Module {
                 + params[VOLUME_ATT].getValue()
                 * (inputs[VOLUME_CV_INPUT].isConnected()
                    ? inputs[VOLUME_CV_INPUT].getVoltage() : 0.f) * 0.1f,
-                0.f, 1.f) * 4.f;  // 0..4x gain, pushes into ADAA saturation at high levels
+                0.f, GLASS_VOLUME_MAX) * GLASS_VOLUME_SCALE;  // 0..8x gain, pushes into ADAA saturation at high levels
 
             // Audio in gain: cached sub-rate, matching Aulos usage.
             float audioInGain = clamp(
@@ -807,13 +829,13 @@ struct Glass : Module {
         const float baseScale = 0.4f;
         float inL = mixL * baseScale * cachedVolume;
         float inR = mixR * baseScale * cachedVolume;
-        float satL = mixSaturatorL.process(inL)*1.9f;
-        float satR = mixSaturatorR.process(inR)*1.9f;
+        float satL = mixSaturatorL.process(inL) * GLASS_OUT_GAIN;
+        float satR = mixSaturatorR.process(inR) * GLASS_OUT_GAIN;
         outputs[AUDIO_L_OUTPUT].setChannels(polyChannels);
         outputs[AUDIO_R_OUTPUT].setChannels(polyChannels);
         if (!polyNotes) {
-            outputs[AUDIO_L_OUTPUT].setVoltage(clamp(satL, -12.f, 12.f));
-            outputs[AUDIO_R_OUTPUT].setVoltage(clamp(satR, -12.f, 12.f));
+            outputs[AUDIO_L_OUTPUT].setVoltage(clamp(satL, -GLASS_OUT_CLAMP_V, GLASS_OUT_CLAMP_V));
+            outputs[AUDIO_R_OUTPUT].setVoltage(clamp(satR, -GLASS_OUT_CLAMP_V, GLASS_OUT_CLAMP_V));
         } else {
             // Same gain staging and saturation as the mix, per channel, and
             // the same RMS follower on each channel for ENV. The mix above
@@ -821,8 +843,10 @@ struct Glass : Module {
             const float polyScale = baseScale * cachedVolume;
             const bool  envPatched = outputs[ENV_OUTPUT].isConnected();
             for (int ch = 0; ch < polyChannels; ++ch) {
-                const float channelL = clamp(polySaturatorL[ch].process(polyMixL[ch] * polyScale) * 1.9f, -12.f, 12.f);
-                const float channelR = clamp(polySaturatorR[ch].process(polyMixR[ch] * polyScale) * 1.9f, -12.f, 12.f);
+                const float channelL = clamp(polySaturatorL[ch].process(polyMixL[ch] * polyScale) * GLASS_OUT_GAIN,
+                                             -GLASS_OUT_CLAMP_V, GLASS_OUT_CLAMP_V);
+                const float channelR = clamp(polySaturatorR[ch].process(polyMixR[ch] * polyScale) * GLASS_OUT_GAIN,
+                                             -GLASS_OUT_CLAMP_V, GLASS_OUT_CLAMP_V);
                 outputs[AUDIO_L_OUTPUT].setVoltage(channelL, ch);
                 outputs[AUDIO_R_OUTPUT].setVoltage(channelR, ch);
                 if (envPatched) {

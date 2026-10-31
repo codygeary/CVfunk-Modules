@@ -177,15 +177,21 @@ struct Twang : Module {
     // (one instrument in a room, mono sum = 2x core) instead of being two
     // independent resonators.
     TwangDCBlocker   dcBlocker;
-    TwangADAADrive   outputDrive;
+    SoftSatDrive     outputDrive;   // after the voice sum, outside any string loop; see SoftSat.h
     // Modal body.
     TwangBodyModal   body;
     TwangSpaceDelay  spaceL, spaceR;
     // Per-voice output chain for Poly Out, one quad at a time. The bodies
     // share their coefficients across lanes
     TwangDCBlockerSIMD  polyDC[TWANG_QUADS];
-    TwangADAADriveSIMD  polyDrive[TWANG_QUADS];
+    SoftSatDrive4       polyDrive[TWANG_QUADS];
     TwangBodyModalSIMD  polyBody[TWANG_QUADS];
+    // Output limiters in place of the hard 10 V rail clamps: linear to 8 V,
+    // then soft into 10 V (SoftLimiter, SoftSat.h). Body out, mono and poly,
+    // and Pickup Output, mono and poly.
+    SoftLimiter         bodyLimitL, bodyLimitR, pickupLimit;
+    SoftLimiter4        bodyPolyLimit[TWANG_QUADS];
+    SoftLimiter         pickupPolyLimit[TWANG_MAX_POLY];
     float_4             polyVoice[TWANG_QUADS];
     // Pickup Output: a DC blocker per quad, and this sample's
     // per-voice readings.
@@ -479,6 +485,7 @@ struct Twang : Module {
         body.clear();
         dcBlocker.reset();
         outputDrive.reset();
+        resetLimiters();
         for (int q = 0; q < TWANG_QUADS; ++q) {
             polyDC[q].reset(); polyDrive[q].reset(); polyBody[q].clear();
             polyVoice[q] = float_4(0.f);
@@ -553,6 +560,12 @@ struct Twang : Module {
             base = std::max(0.f, std::min(1.f, base + att * cv));
         }
         return base;
+    }
+
+    void resetLimiters() {
+        bodyLimitL.reset(); bodyLimitR.reset(); pickupLimit.reset();
+        for (int q = 0; q < TWANG_QUADS; ++q) bodyPolyLimit[q].reset();
+        for (int v = 0; v < TWANG_MAX_POLY; ++v) pickupPolyLimit[v].reset();
     }
 
     void process(const ProcessArgs& args) override {
@@ -1133,6 +1146,7 @@ struct Twang : Module {
         if (bodyOn && !bodyWasOn) {
             dcBlocker.reset();
             outputDrive.reset();
+            resetLimiters();
             body.clear();
             spaceL.clear();
             spaceR.clear();
@@ -1233,7 +1247,7 @@ struct Twang : Module {
                         int v = q * 4 + lane;
                         if (v >= nVoices) break;
                         float y = pickupArr[lane] * pickupScale;
-                        y = std::isfinite(y) ? std::max(-10.f, std::min(10.f, y)) : 0.f;
+                        y = pickupPolyLimit[v].process(std::isfinite(y) ? y : 0.f);
                         outputs[OUT_L].setVoltage(y, v);
                         outputs[OUT_R].setVoltage(y, v);
                     }
@@ -1243,7 +1257,7 @@ struct Twang : Module {
                 for (int q = 0; q < nQuads; ++q) pickupSum += pickupVoice[q];
                 float y = (pickupSum[0] + pickupSum[1] + pickupSum[2] + pickupSum[3])
                         * a_polyNormalize * pickupScale;
-                y = std::isfinite(y) ? std::max(-10.f, std::min(10.f, y)) : 0.f;
+                y = pickupLimit.process(std::isfinite(y) ? y : 0.f);
                 outputs[OUT_L].setChannels(1);
                 outputs[OUT_R].setChannels(1);
                 outputs[OUT_L].setVoltage(y);
@@ -1267,14 +1281,16 @@ struct Twang : Module {
             for (int q = 0; q < nQuads; ++q) {
                 float_4 x = polyDrive[q].process(polyDC[q].process(polyVoice[q] * float_4(scale)),
                                                  cachedDriveGain);
-                x = rack::simd::clamp(polyBody[q].process(x) * float_4(TWANG_OUTPUT_MAKEUP * cachedVolume),
-                                      float_4(-10.f), float_4(10.f));
+                x = polyBody[q].process(x) * float_4(TWANG_OUTPUT_MAKEUP * cachedVolume);
+                // Non-finite lanes go to zero before the limiter, so its state stays clean.
+                x = rack::simd::ifelse(x == x, x, float_4(0.f));
+                x = bodyPolyLimit[q].process(x);
                 float tmp[4];
                 x.store(tmp);
                 for (int lane = 0; lane < 4; ++lane) {
                     int v = q * 4 + lane;
                     if (v >= nVoices) break;
-                    float y = std::isfinite(tmp[lane]) ? tmp[lane] : 0.f;
+                    float y = tmp[lane];
                     outputs[OUT_L].setVoltage(y, v);
                     outputs[OUT_R].setVoltage(y, v);
                 }
@@ -1282,8 +1298,9 @@ struct Twang : Module {
         } else {
             outputs[OUT_L].setChannels(1);
             outputs[OUT_R].setChannels(1);
-            outputs[OUT_L].setVoltage(std::max(-10.f, std::min(10.f, voiceOutL * cachedVolume)));
-            outputs[OUT_R].setVoltage(std::max(-10.f, std::min(10.f, voiceOutR * cachedVolume)));
+            float outL = voiceOutL * cachedVolume, outR = voiceOutR * cachedVolume;
+            outputs[OUT_L].setVoltage(bodyLimitL.process(std::isfinite(outL) ? outL : 0.f));
+            outputs[OUT_R].setVoltage(bodyLimitR.process(std::isfinite(outR) ? outR : 0.f));
         }
     }
 };

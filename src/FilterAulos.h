@@ -12,7 +12,6 @@
 //     - AulosDCBlocker, AulosNyquistCap   <- FilterTriton.h (MIT)
 //     - AulosEnvFollower                  <- Triton.cpp (MIT)
 //     - aulosLagrange()                   <- Droplet.cpp (MIT, original math)
-//     - ADAADrive                         <- Triton.cpp (MIT)
 //   New structures (AulosWaveguide, AulosJetDelay, AulosBreathEnv,
 //   aulosJetFunction) are original to this file.
 //
@@ -23,6 +22,7 @@
 #include <vector>
 #include <algorithm>
 #include "rack.hpp"
+#include "SoftSat.h"
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Utility
@@ -204,43 +204,6 @@ struct AulosEnvFollower {
         return sqrtf(rms < 0.f ? 0.f : rms);
     }
     void reset() { rms = 0.f; }
-};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// ADAADrive
-// Anti-derivative anti-aliased tanh saturator. Adapted from Triton.cpp (MIT).
-// Used as the reed nonlinearity in the waveguide loop.
-//
-// driveGain range: 1.0 (transparent / linear waveguide) to ~8.0 (hard reed).
-// Input expected roughly in [-1,1] at driveGain=1.
-// ─────────────────────────────────────────────────────────────────────────────
-struct ADAADrive {
-    float lastInput = 0.f;
-
-    static float polyTanh(float x) {
-        float x2 = x * x;
-        return x - x * x2 * (1.f/3.f - x2 * (2.f/15.f - 17.f/315.f * x2));
-    }
-    static float antiderivative(float x) {
-        float x2 = x * x;
-        return 0.5f*x2 - (1.f/12.f)*x2*x2 + (1.f/45.f)*x2*x2*x2
-               - (17.f/2520.f)*x2*x2*x2*x2;
-    }
-    static float applyADAA(float input, float last) {
-        float d = input - last;
-        return fabsf(d) > 1e-6f
-             ? (antiderivative(input) - antiderivative(last)) / d
-             : polyTanh(input);
-    }
-
-    float process(float inV, float driveGain) {
-        float sig  = rack::clamp(inV * driveGain, -13.14f, 13.14f);
-        float norm = sig / 10.f;
-        float out  = applyADAA(norm, lastInput);
-        lastInput  = norm;
-        return rack::clamp(out * 6.9f, -10.f, 10.f);
-    }
-    void reset() { lastInput = 0.f; }
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -10,7 +10,10 @@
 ////////////////////////////////////////////////////////////
 #include "rack.hpp"
 #include "plugin.hpp"
+#include "SoftSat.h"
 
+// The output saturator is SoftSat (SoftSat.h) on volts / 10; the 6.9 output
+// scale is applied with the volume.
 struct Node : Module {
     enum ParamId {
         MUTE1_PARAM, MUTE2_PARAM,
@@ -58,9 +61,10 @@ struct Node : Module {
     float volTotalL = 0.0f,   volTotalR = 0.0f;
     float Ch1TotalL = 0.0f,   Ch1TotalR = 0.0f;
     float Ch2TotalL = 0.0f,   Ch2TotalR = 0.0f;
-    // Previous ADAA input per polyphony voice. The poly output path saturates each voice, so
-    // one shared history would hand voice c the previous voice's sample. Mono uses index 0.
-    float lastInputL[16] = {0.0f}, lastInputR[16] = {0.0f};
+    // Previous saturator input per polyphony voice, and its root (see NodeSat). The poly
+    // output path saturates each voice, so one shared history would hand voice c the
+    // previous voice's sample. Mono uses index 0.
+    SoftSat satL[16], satR[16];
     float decayRate = 0.999f;   // metering decay, a pure function of the sample rate
     float volume = 0.0f;
     float Ch1L = 0.0f, Ch1R = 0.0f;
@@ -318,17 +322,9 @@ struct Node : Module {
                 float outR = (ch1R * fadeLevel[0] * gain1 * channel1Amt) +
                              (ch2R * fadeLevel[1] * gain2 * channel2Amt);
         
-                // Clamp and ADAA just like stereo mode
-                float maxHeadRoom = 13.14f;
-                outL = clamp(outL, -maxHeadRoom, maxHeadRoom);
-                outR = clamp(outR, -maxHeadRoom, maxHeadRoom);
-
-                float inputL = outL / 10.f; //fix ADAA to be more technically correct
-                float inputR = outR / 10.f;
-                outL = applyADAA(inputL, lastInputL[c], args.sampleRate);
-                outR = applyADAA(inputR, lastInputR[c], args.sampleRate);
-                lastInputL[c] = inputL;  // Store input, not output; one history per voice
-                lastInputR[c] = inputR;
+                // Saturate just like stereo mode
+                outL = satL[c].process(outL * 0.1f);
+                outR = satR[c].process(outR * 0.1f);
         
                 outputs[OUT1].setVoltage(clamp(outL * volume * 6.9f, -10.f, 10.f), c);
                 outputs[OUT2].setVoltage(clamp(outR * volume * 6.9f, -10.f, 10.f), c);
@@ -336,15 +332,8 @@ struct Node : Module {
         }
         else {
             // ===== ADAA stereo-mix path =====
-            float maxHeadRoom = 13.14f;
-            outL = clamp(outL, -maxHeadRoom, maxHeadRoom);
-            outR = clamp(outR, -maxHeadRoom, maxHeadRoom);
-            float inputL = outL / 10.f;
-            float inputR = outR / 10.f;
-            outL = applyADAA(inputL, lastInputL[0], args.sampleRate);
-            outR = applyADAA(inputR, lastInputR[0], args.sampleRate);
-            lastInputL[0] = inputL;  // Store input, not output
-            lastInputR[0] = inputR;
+            outL = satL[0].process(outL * 0.1f);
+            outR = satR[0].process(outR * 0.1f);
         
             // Without this the port keeps the channel count from a previous poly pass, leaving
             // stale voltages on voices 1..N-1 after the menu option is switched off.
@@ -369,26 +358,6 @@ struct Node : Module {
         return sum / channels;
     }
  
-    float applyADAA(float input, float lastInput, float sampleRate) {
-        float delta = input - lastInput;
-        if (fabs(delta) > 1e-6) {
-            return (antiderivative(input) - antiderivative(lastInput)) / delta;
-        } else {
-            return polyTanh(input);
-        }
-    }
-
-
-    float antiderivative(float x) {
-        float x2 = x * x;
-        return 0.5f * x2 - (1.0f/12.0f) * x2*x2 + (1.0f/45.0f) * x2*x2*x2 - (17.0f/2520.0f) * x2*x2*x2*x2;
-    } 
-   
-    float polyTanh(float x) {
-        float x2 = x * x;
-        return x - x * x2 * (1.0f/3.0f - x2 * (2.0f/15.0f - 17.0f/315.0f * x2));
-    }
-    
     float polySin(float x) {
         float x2 = x * x;
         return x - x * x2 * (1.0f/6.0f - x2 * (1.0f/120.0f - x2 / 5040.0f));

@@ -237,8 +237,18 @@ static inline float hotPotClamp(float x, float lo, float hi) {
 
 // -----------------------------------------------------------------------------
 // HotPotSat -- HazeLoopSat's curve with adjustable knee and width.
-// Exactly linear below the knee, cubic into a zero-slope ceiling, first-order
-// ADAA throughout. No corner anywhere, so it never hard-clips.
+// Exactly linear below the knee, cubic into a zero-slope ceiling, no corner
+// anywhere.
+//
+// The curve is written as x - r(x), where the residual r is zero below the
+// knee, and first-order ADAA is applied to r alone. Full ADAA of the whole
+// curve averages the linear part too, (x + last) / 2: a half-sample delay
+// that the exact fast path below the knee does not have. Switching between
+// the two at every knee crossing stepped the output by half the sample-to-
+// sample change, volts on a hot, bright signal: a click, which the tank then
+// recirculated. Here the linear part is always x, so there is nothing to
+// switch. The price is that a fast signal well past the ceiling can overshoot
+// it by up to half a step; callers that need a hard ceiling clamp to it.
 // -----------------------------------------------------------------------------
 struct HotPotSat {
     float knee    = BUS_SAT_KNEE;
@@ -252,35 +262,36 @@ struct HotPotSat {
         ceiling = knee + 2.f * width / 3.f;
     }
 
-    float shape(float x) const {
+    // r(x) = x - shape(x): cubic past the knee, then x - ceiling.
+    float residual(float x) const {
         float m = fabsf(x);
-        if (m <= knee) return x;
-        if (m >= knee + width) return (x < 0.f) ? -ceiling : ceiling;
+        if (m <= knee) return 0.f;
         float u = m - knee;
-        float g = knee + u - u * u * u / (3.f * width * width);
-        return (x < 0.f) ? -g : g;
+        float r = (u >= width) ? u - 2.f * width / 3.f : u * u * u / (3.f * width * width);
+        return (x < 0.f) ? -r : r;
     }
 
-    // Antiderivative of shape() (even function).
-    float antiderivative(float x) const {
+    // Antiderivative of residual() (even function). Small numbers near the
+    // knee, so the difference quotient keeps its precision.
+    float residualAntiderivative(float x) const {
         float m = fabsf(x);
-        if (m <= knee) return 0.5f * m * m;
-        if (m >= knee + width) {
-            float offset = -0.5f * knee * knee - (2.f / 3.f) * knee * width - 0.25f * width * width;
-            return ceiling * m + offset;
-        }
+        if (m <= knee) return 0.f;
         float u = m - knee;
-        return knee * m + 0.5f * u * u - u * u * u * u / (12.f * width * width) - 0.5f * knee * knee;
+        if (u >= width) {
+            float s = u - width;
+            return width * width / 12.f + width / 3.f * s + 0.5f * s * s;
+        }
+        return u * u * u * u / (12.f * width * width);
     }
 
     float process(float x) {
         // Linear fast path: exact identity, no divide.
         if (fabsf(x) <= knee && fabsf(last) <= knee) { last = x; return x; }
         float step = x - last;
-        float out  = (fabsf(step) > 1e-3f) ? (antiderivative(x) - antiderivative(last)) / step
-                                           : shape(0.5f * (x + last));
+        float r    = (fabsf(step) > 1e-3f) ? (residualAntiderivative(x) - residualAntiderivative(last)) / step
+                                           : residual(0.5f * (x + last));
         last = x;
-        return out;
+        return x - r;
     }
 
     void reset() { last = 0.f; }
@@ -1963,8 +1974,10 @@ struct HotPot : Module {
         const float warmL = dcOutLast[0];
         const float warmR = dcOutLast[1];
 
-        float outL = busSatL.process(warmL) * mainMuteGain;
-        float outR = busSatR.process(warmR) * mainMuteGain;
+        // The bus limiter can overshoot by half a step on fast material past
+        // its ceiling (see HotPotSat); the output holds to the ceiling.
+        float outL = hotPotClamp(busSatL.process(warmL), -busSatL.ceiling, busSatL.ceiling) * mainMuteGain;
+        float outR = hotPotClamp(busSatR.process(warmR), -busSatR.ceiling, busSatR.ceiling) * mainMuteGain;
 
         // Non-finite recovery: clear every stateful stage.
         if (!std::isfinite(outL) || !std::isfinite(outR)) {

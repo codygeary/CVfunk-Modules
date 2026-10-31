@@ -32,31 +32,39 @@ static constexpr int   HAZE_VOICES        =  3;
 
 static constexpr float HAZE_SAT_KNEE  = 7.f;
 static constexpr float HAZE_SAT_WIDTH = 10.5f;
-static constexpr float HAZE_SAT_CEIL  = HAZE_SAT_KNEE + 2.f * HAZE_SAT_WIDTH / 3.f;  // 14V
+// Ceiling = knee + 2 * width / 3 = 14V.
 
-static inline float hazeSatShape(float x) {
+// The curve is linear below the knee, cubic into a zero-slope ceiling. It is
+// written as x - r(x), where the residual r is zero below the knee, and ADAA
+// is applied to r alone. Full ADAA of the whole curve averages the linear part
+// too, (x + last) / 2: a half-sample delay the exact fast path below the knee
+// does not have, so every knee crossing stepped the output by half the
+// sample-to-sample change -- a click that then recirculated in the loop. Here
+// the linear part is always x, so there is nothing to switch. A fast signal
+// well past the ceiling can overshoot it by up to half a step, which the loop
+// tolerates.
+
+// r(x) = x - shape(x): cubic past the knee, then x - ceiling.
+static inline float hazeSatResidual(float x) {
     float m = fabsf(x);
-    if (m <= HAZE_SAT_KNEE) return x;
-    if (m >= HAZE_SAT_KNEE + HAZE_SAT_WIDTH) return (x < 0.f) ? -HAZE_SAT_CEIL : HAZE_SAT_CEIL;
+    if (m <= HAZE_SAT_KNEE) return 0.f;
     float u = m - HAZE_SAT_KNEE;
-    float g = HAZE_SAT_KNEE + u - u * u * u / (3.f * HAZE_SAT_WIDTH * HAZE_SAT_WIDTH);
-    return (x < 0.f) ? -g : g;
+    float r = (u >= HAZE_SAT_WIDTH) ? u - 2.f * HAZE_SAT_WIDTH / 3.f
+                                    : u * u * u / (3.f * HAZE_SAT_WIDTH * HAZE_SAT_WIDTH);
+    return (x < 0.f) ? -r : r;
 }
 
-// Antiderivative of hazeSatShape (even function). Used for the ADAA difference.
-static inline float hazeSatAnti(float x) {
+// Antiderivative of hazeSatResidual (even function). Small numbers near the
+// knee, so the ADAA difference keeps its precision.
+static inline float hazeSatResidualAnti(float x) {
     float m = fabsf(x);
-    if (m <= HAZE_SAT_KNEE) return 0.5f * m * m;
-    if (m >= HAZE_SAT_KNEE + HAZE_SAT_WIDTH) {
-        float Cg = -0.5f * HAZE_SAT_KNEE * HAZE_SAT_KNEE
-                 - (2.f / 3.f) * HAZE_SAT_KNEE * HAZE_SAT_WIDTH
-                 - 0.25f * HAZE_SAT_WIDTH * HAZE_SAT_WIDTH;
-        return HAZE_SAT_CEIL * m + Cg;
-    }
+    if (m <= HAZE_SAT_KNEE) return 0.f;
     float u = m - HAZE_SAT_KNEE;
-    return HAZE_SAT_KNEE * m + 0.5f * u * u
-         - u * u * u * u / (12.f * HAZE_SAT_WIDTH * HAZE_SAT_WIDTH)
-         - 0.5f * HAZE_SAT_KNEE * HAZE_SAT_KNEE;
+    if (u >= HAZE_SAT_WIDTH) {
+        float s = u - HAZE_SAT_WIDTH;
+        return HAZE_SAT_WIDTH * HAZE_SAT_WIDTH / 12.f + HAZE_SAT_WIDTH / 3.f * s + 0.5f * s * s;
+    }
+    return u * u * u * u / (12.f * HAZE_SAT_WIDTH * HAZE_SAT_WIDTH);
 }
 
 struct HazeLoopSat {
@@ -64,13 +72,13 @@ struct HazeLoopSat {
     inline float process(float x) {
         // Fully-linear fast path: exact identity, no divide.
         if (fabsf(x) <= HAZE_SAT_KNEE && fabsf(last) <= HAZE_SAT_KNEE) { last = x; return x; }
-        // ADAA: when the step is tiny the difference quotient is ill-conditioned,
-        // so fall back to the midpoint value (agrees to second order).
-        float d   = x - last;
-        float out = (fabsf(d) > 1e-3f) ? (hazeSatAnti(x) - hazeSatAnti(last)) / d
-                                       : hazeSatShape(0.5f * (x + last));
+        // ADAA on the residual: when the step is tiny the difference quotient
+        // is ill-conditioned, so fall back to the midpoint value.
+        float d = x - last;
+        float r = (fabsf(d) > 1e-3f) ? (hazeSatResidualAnti(x) - hazeSatResidualAnti(last)) / d
+                                     : hazeSatResidual(0.5f * (x + last));
         last = x;
-        return out;
+        return x - r;
     }
     void reset() { last = 0.f; }
 };

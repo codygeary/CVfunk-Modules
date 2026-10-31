@@ -33,6 +33,7 @@
 #include <vector>
 #include <algorithm>
 #include "rack.hpp"
+#include "SoftSat.h"
 
 using float_4 = rack::simd::float_4;
 
@@ -147,13 +148,9 @@ struct TwangAllpass1SIMD {
     void reset() { x1 = float_4(0.f); y1 = float_4(0.f); }
 };
 
-// --------------------------------------------------------------------------
-// TwangADAADrive
-// Anti-derivative anti-aliased tanh saturator. Scalar: this sits after the
-// voice sum, once per output channel, not inside any string loop.
-// --------------------------------------------------------------------------
-// 4-lane versions of the two scalar stages, for the polyphonic output path.
-// Shared coefficients, per-lane state -- the same pattern as the mode banks.
+// 4-lane DC blocker, for the polyphonic output path (its drive is
+// SoftSatDrive4, in SoftSat.h). Shared coefficients, per-lane state -- the
+// same pattern as the mode banks.
 struct TwangDCBlockerSIMD {
     float_4 x1 = float_4(0.f), y1 = float_4(0.f);
     float   R  = 0.9995f;
@@ -166,72 +163,6 @@ struct TwangDCBlockerSIMD {
         return y1;
     }
     void reset() { x1 = y1 = float_4(0.f); }
-};
-
-struct TwangADAADriveSIMD {
-    float_4 lastInput = float_4(0.f);
-
-    static float_4 polyTanh(float_4 x) {
-        float_4 x2 = x * x;
-        return x - x * x2 * (float_4(1.f/3.f) - x2 * (float_4(2.f/15.f)
-                                                     - float_4(17.f/315.f) * x2));
-    }
-    static float_4 antiderivative(float_4 x) {
-        float_4 x2 = x * x, x4 = x2 * x2;
-        return float_4(0.5f)*x2 - float_4(1.f/12.f)*x4 + float_4(1.f/45.f)*x4*x2
-             - float_4(17.f/2520.f)*x4*x4;
-    }
-    float_4 process(float_4 inV, float driveGain) {
-        float_4 sig  = rack::simd::clamp(inV * float_4(driveGain),
-                                         float_4(-13.14f), float_4(13.14f));
-        // Same fold-back clamp as the scalar version above.
-        float_4 norm = rack::simd::clamp(sig * float_4(0.1f),
-                                         float_4(-1.f), float_4(1.f));
-        float_4 d    = norm - lastInput;
-        // Branchless equivalent of the scalar version's small-delta guard.
-        float_4 safe = rack::simd::ifelse(rack::simd::fabs(d) > float_4(1e-6f),
-                                          d, float_4(1.f));
-        float_4 quot = (antiderivative(norm) - antiderivative(lastInput)) / safe;
-        float_4 out  = rack::simd::ifelse(rack::simd::fabs(d) > float_4(1e-6f),
-                                          quot, polyTanh(norm));
-        lastInput = norm;
-        return rack::simd::clamp(out * float_4(6.9f), float_4(-10.f), float_4(10.f));
-    }
-    void reset() { lastInput = float_4(0.f); }
-};
-
-struct TwangADAADrive {
-    float lastInput = 0.f;
-
-    static float polyTanh(float x) {
-        float x2 = x * x;
-        return x - x * x2 * (1.f/3.f - x2 * (2.f/15.f - 17.f/315.f * x2));
-    }
-    static float antiderivative(float x) {
-        float x2 = x * x;
-        return 0.5f*x2 - (1.f/12.f)*x2*x2 + (1.f/45.f)*x2*x2*x2
-               - (17.f/2520.f)*x2*x2*x2*x2;
-    }
-    static float applyADAA(float input, float last) {
-        float d = input - last;
-        return fabsf(d) > 1e-6f
-             ? (antiderivative(input) - antiderivative(last)) / d
-             : polyTanh(input);
-    }
-
-    // The polynomial approximations are only accurate for small inputs,
-    // so normalize into a safe range before applying them.
-    float process(float inV, float driveGain) {
-        float sig  = std::max(-13.14f, std::min(13.14f, inV * driveGain));
-        // Past |x| ~ 1.1 the polynomial folds back instead of saturating; the
-        // clamp above lets norm reach 1.314. See GlassADAADrive.
-        float norm = std::max(-1.f, std::min(1.f, sig / 10.f));
-        float out  = applyADAA(norm, lastInput);
-        lastInput  = norm;
-        return std::max(-10.f, std::min(10.f, out * 6.9f));
-    }
-
-    void reset() { lastInput = 0.f; }
 };
 
 // --------------------------------------------------------------------------

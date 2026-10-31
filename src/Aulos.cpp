@@ -22,7 +22,7 @@ struct AulosVoice {
     AulosWaveguide   leftGoingRail;    // bell -> embouchure (reflected wave)
     AulosJetDelay    jetDelay;
     AulosBreathEnv   breathEnv;
-    ADAADrive        loopSaturator;
+    SoftSatDrive     loopSaturator;   // reed nonlinearity in the bore loop; see SoftSat.h
     AulosDCBlocker   dcBlocker;
     AulosDCBlocker   outputDCBlocker;
     AulosNyquistCap  outputCap;

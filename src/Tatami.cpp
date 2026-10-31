@@ -53,7 +53,8 @@ float wrapToPi(float x) {
 }
 
 
-// Sine approximation with cyclic input
+// Sine approximation with cyclic input. Taylor to x^11, so it is within
+// about 0.001 of sin at the wrap point (to x^9 it was 0.007 off).
 float polySin(float x) {
     x = wrapToPi(x);
     float x2 = x * x;       // x^2
@@ -61,19 +62,113 @@ float polySin(float x) {
     float x5 = x3 * x2;     // x^5
     float x7 = x5 * x2;     // x^7
     float x9 = x7 * x2;     // x^9
-    return x - x3 / 6.0f + x5 / 120.0f - x7 / 5040.0f + x9 / 362880.0f;
+    float x11 = x9 * x2;    // x^11
+    return x - x3 / 6.0f + x5 / 120.0f - x7 / 5040.0f + x9 / 362880.0f - x11 / 39916800.0f;
 }
 
 
-// Cosine approximation with cyclic input
+// Cosine approximation with cyclic input. Taylor to x^10, so it is within
+// about 0.002 of cos at the wrap point (to x^8 it was 0.024 off). It is the
+// antiderivative the folder's ADAA uses for polySin, so the two must agree.
 float polyCos(float x) {
     x = wrapToPi(x);
     float x2 = x * x;       // x^2
     float x4 = x2 * x2;     // x^4
     float x6 = x4 * x2;     // x^6
     float x8 = x6 * x2;     // x^8
-    return 1.0f - x2 / 2.0f + x4 / 24.0f - x6 / 720.0f + x8 / 40320.0f;
+    float x10 = x8 * x2;    // x^10
+    return 1.0f - x2 / 2.0f + x4 / 24.0f - x6 / 720.0f + x8 / 40320.0f - x10 / 3628800.0f;
 }
+
+// -----------------------------------------------------------------------------
+// TatamiFolder -- the wavefolding curve and its first-order ADAA, one per
+// channel and side.
+//
+// The SHAPE control morphs through three curves:
+//   logistic L(x) = 2 / (1 + e^-2x) - 1     antiderivative log(2 cosh x)
+//   sine     S(x) = sin x                   antiderivative -cos x
+//   power    P(x) = sin(sgn(x) |x|^p)       no closed form
+// 0..1 morphs L to S, 1..2 morphs S to P with p rising 1 to 1.5, and 2..3
+// morphs P (p = 1.5) back to L.
+//
+// ADAA outputs the curve's average over the step from the previous input to
+// this one. L and S use their antiderivatives; P uses Simpson's rule over the
+// step, which needs no divide. Each piece is an average over the same step,
+// so the morph of the averages is the average of the morph.
+// -----------------------------------------------------------------------------
+struct TatamiFolder {
+    float lastInput    = 0.f;
+    float lastPower    = 0.f;   // P(lastInput) at lastExponent, reused next sample
+    float lastExponent = -1.f;
+
+    static float logistic(float x) {
+        return 2.0f / (1.0f + expf(-2.0f * x)) - 1.0f;
+    }
+    // log(2 cosh x), written so it never overflows.
+    static float logisticAntiderivative(float x) {
+        float m = fabsf(x);
+        return m + log1pf(expf(-2.0f * m));
+    }
+    static float powerSin(float x, float exponent) {
+        return polySin(sgn(x) * powf(fabsf(x), exponent));
+    }
+
+    // Static curve value, for the display and for the symmetry offset.
+    static float shapeValue(float x, float shape) {
+        if (shape <= 1.0f)
+            return logistic(x) * (1.f - shape) + polySin(x) * shape;
+        if (shape <= 2.0f) {
+            float morph = shape - 1.f;
+            return polySin(x) * (1.f - morph) + powerSin(x, 1.f + 0.5f * morph) * morph;
+        }
+        float morph = shape - 2.f;
+        return powerSin(x, 1.5f) * (1.f - morph) + logistic(x) * morph;
+    }
+
+    // Average of L and of S over [last, x]. Below the step size where the
+    // difference quotient loses precision (relative to |x|, since the
+    // antiderivatives grow with it), the midpoint value stands in.
+    static void averageLS(float x, float last, float& avgL, float& avgS) {
+        float delta = x - last;
+        if (fabsf(delta) > 1e-3f * (1.f + fabsf(x))) {
+            avgL = (logisticAntiderivative(x) - logisticAntiderivative(last)) / delta;
+            avgS = (polyCos(last) - polyCos(x)) / delta;
+        } else {
+            float mid = 0.5f * (x + last);
+            avgL = logistic(mid);
+            avgS = polySin(mid);
+        }
+    }
+
+    float averageP(float x, float exponent) {
+        float before = (exponent == lastExponent) ? lastPower : powerSin(lastInput, exponent);
+        float now    = powerSin(x, exponent);
+        float mid    = powerSin(0.5f * (x + lastInput), exponent);
+        lastPower    = now;
+        lastExponent = exponent;
+        return (before + 4.f * mid + now) * (1.f / 6.f);
+    }
+
+    float process(float x, float shape) {
+        float avgL, avgS;
+        averageLS(x, lastInput, avgL, avgS);
+        float out;
+        if (shape <= 1.0f) {
+            out = avgL * (1.f - shape) + avgS * shape;
+            lastExponent = -1.f;   // P was not tracked this sample
+        } else if (shape <= 2.0f) {
+            float morph = shape - 1.f;
+            out = avgS * (1.f - morph) + averageP(x, 1.f + 0.5f * morph) * morph;
+        } else {
+            float morph = shape - 2.f;
+            out = averageP(x, 1.5f) * (1.f - morph) + avgL * morph;
+        }
+        lastInput = x;
+        return out;
+    }
+
+    void reset() { lastInput = 0.f; lastPower = 0.f; lastExponent = -1.f; }
+};
 
 
 struct SecondOrderHPF {
@@ -114,41 +209,44 @@ struct SecondOrderHPF {
     }
 };
 
-#include "Filter6pButter.h"
-#define OVERSAMPLING_FACTOR 8
-class OverSamplingShaper {
-public:
-    OverSamplingShaper() {
-        interpolatingFilter.setCutoffFreq(1.f / (OVERSAMPLING_FACTOR * 4));
-        decimatingFilter.setCutoffFreq(1.f / (OVERSAMPLING_FACTOR * 4));
-    }
-    float process(float input) {
-        float signal;
-        for (int i = 0; i < OVERSAMPLING_FACTOR; ++i) {
-            signal = (i == 0) ? input * OVERSAMPLING_FACTOR : 0.f;
-            signal = interpolatingFilter.process(signal);
-            signal = processShape(signal);
-            signal = decimatingFilter.process(signal);
-        }
-        return signal;
-    }
-    void reset() {
-        interpolatingFilter.reset();
-        decimatingFilter.reset();
-    }
-private:
-    virtual float processShape(float) = 0;
-    Filter6PButter interpolatingFilter;
-    Filter6PButter decimatingFilter;
-};
+static constexpr float COMPRESS_ENV_FLOOR = 0.01f;   // volts; see the envelope in process()
 
-// Define the OverSamplingShaper derived class
-class SimpleShaper : public OverSamplingShaper {
-private:
-    float processShape(float input) override {
-        // No additional shaping; just pass through
-        return input;
+#include "Filter6pButter.h"
+// -----------------------------------------------------------------------------
+// TatamiFolder2x -- the folder, optionally run at twice the sample rate.
+//
+// Zero-stuffed upsample (gain 2 restores the level), fold with ADAA at the 2x
+// rate, then decimate; both filters are 6-pole Butterworths at 0.45 of the
+// base rate. At 2x the ADAA's averaging also sits over the interpolator's
+// leftover image just under the 2x Nyquist, which is why 2x measured cleaner
+// than 4x or 8x through the same filters: 18-31 dB less aliasing than ADAA
+// alone at high density, for about four times the folder's cost. DC passes at
+// unity, so the static symmetry offset still matches TatamiFolder::shapeValue.
+// -----------------------------------------------------------------------------
+struct TatamiFolder2x {
+    Filter6PButter up, down;
+    TatamiFolder folder;
+
+    TatamiFolder2x() {
+        up.setCutoffFreq(0.45f * 0.5f);     // as a fraction of the 2x rate
+        down.setCutoffFreq(0.45f * 0.5f);
     }
+    bool wasOversampling = false;
+
+    // oversample = false runs the folder at the base rate (ADAA alone). The
+    // resampling filters are cleared when 2x is switched on, so they never
+    // replay what they held from before.
+    float process(float x, float shape, bool oversample) {
+        if (oversample != wasOversampling) {
+            wasOversampling = oversample;
+            up.reset();
+            down.reset();
+        }
+        if (!oversample) return folder.process(x, shape);
+        down.process(folder.process(up.process(2.f * x), shape));
+        return down.process(folder.process(up.process(0.f), shape));
+    }
+    void reset() { up.reset(); down.reset(); folder.reset(); }
 };
 
 struct Tatami : Module {
@@ -195,12 +293,15 @@ struct Tatami : Module {
     float envPeakR[16] = {0.0f};
     float filteredEnvelopeL[16] = {0.0f};
     float filteredEnvelopeR[16] = {0.0f};
-    float lastOutputL = 0.0f;
-    float lastOutputR = 0.0f;
+    TatamiFolder2x folderL[16], folderR[16];
     float outputL[16] = {0.0f};
     float outputR[16] = {0.0f};
     bool initialize = true;
     bool applyFilters = true;
+    // Runs the folder at 2x (TatamiFolder2x). The JSON key and menu slot are
+    // those of the old "8x Supersampling" option, which only lowpassed the
+    // output, so patches that had it on get the real thing.
+    bool isSupersamplingEnabled = false;
     
     // Declare high-pass filter
     SecondOrderHPF hpfL[16], hpfR[16];
@@ -216,11 +317,6 @@ struct Tatami : Module {
     int tempBufferIndex = 0;
     float tempBufferPhase = 0.0f;
 
-    // Initialize Butterworth filter for oversampling
-    SimpleShaper shaperL[16];  // Instance of the oversampling and shaping processor
-    SimpleShaper shaperR[16];  // Instance of the oversampling and shaping processor
-    Filter6PButter butterworthFilter;  // Butterworth filter instance
-    bool isSupersamplingEnabled = false;  // Enable supersampling is off by default
 
     // Save state to JSON
     json_t* toJson() override {
@@ -238,7 +334,6 @@ struct Tatami : Module {
         if (applyFiltersJ) {
             applyFilters = json_is_true(applyFiltersJ);
         }
-
         json_t* isSupersamplingEnabledJ = json_object_get(rootJ, "isSupersamplingEnabled");
         if (isSupersamplingEnabledJ) {
             isSupersamplingEnabled = json_is_true(isSupersamplingEnabledJ);
@@ -273,6 +368,8 @@ struct Tatami : Module {
     }
 
     void onSampleRateChange() override {
+        sampleRate = APP->engine->getSampleRate();
+        initialize = true;   // the HPFs are retuned on the next sample
         // Calculate scale factor based on the current sample rate
         scaleFactor = sampleRate / 96000.0f; // Reference sample rate (96 kHz)
         // Adjust alpha and decayRate based on sample rate
@@ -400,21 +497,24 @@ struct Tatami : Module {
             
             if (c==0){zero_tracking = inputL[0];} //for centering the scope signal
 
-            if (compress > 0.01f){ //check if compression is enabled
-                // Simple peak detection using the absolute maximum of the current input
-                envPeakL[c] = fmax(envPeakL[c] * decayRate, fabs(inputL[c]));
-                envPeakR[c] = fmax(envPeakR[c] * decayRate, fabs(inputR[c]));
+            // Peak envelope, always tracked so that turning compression up
+            // starts from the real level rather than from silence. The floor
+            // caps the compression gain at 5V / floor (54 dB): low enough that
+            // quiet sources such as Glass are brought up to full fold depth,
+            // and the gain is divided back out afterwards anyway.
+            envPeakL[c] = fmax(envPeakL[c] * decayRate, fabs(inputL[c]));
+            envPeakR[c] = fmax(envPeakR[c] * decayRate, fabs(inputR[c]));
+            filteredEnvelopeL[c] = fmax(alpha * envPeakL[c] + (1 - alpha) * filteredEnvelopeL[c], COMPRESS_ENV_FLOOR);
+            filteredEnvelopeR[c] = fmax(alpha * envPeakR[c] + (1 - alpha) * filteredEnvelopeR[c], COMPRESS_ENV_FLOOR);
 
-                filteredEnvelopeL[c] = fmax(filteredEnvelopeL[c],0.1f);
-                filteredEnvelopeR[c] = fmax(filteredEnvelopeR[c],0.1f);
-
-                filteredEnvelopeL[c] = alpha * envPeakL[c] + (1 - alpha) * filteredEnvelopeL[c];
-                filteredEnvelopeR[c] = alpha * envPeakR[c] + (1 - alpha) * filteredEnvelopeR[c];
-
-                // Compress audio inputs:
-                inputL[c] = (inputL[c]/filteredEnvelopeL[c])*compress*5.0f + inputL[c]*(1-compress);
-                inputR[c] = (inputR[c]/filteredEnvelopeR[c])*compress*5.0f + inputR[c]*(1-compress);
-            }
+            // Compression: crossfade from unity gain to the gain that brings
+            // the envelope to 5V. The same gain is divided back out after
+            // folding, so compression changes how hard the folder is hit
+            // without changing the output level. At compress = 0 it is 1.
+            const float compGainL = compress * 5.0f / filteredEnvelopeL[c] + (1.f - compress);
+            const float compGainR = compress * 5.0f / filteredEnvelopeR[c] + (1.f - compress);
+            inputL[c] *= compGainL;
+            inputR[c] *= compGainR;
 
             // Apply Symmetry
             inputL[c] += symmetry;
@@ -428,44 +528,33 @@ struct Tatami : Module {
             inputR[c] = clamp (inputR[c], -200.f, 200.f);
 
             // Apply ADAA wavefolding
-            outputL[c] = applyADAAWaveFolding(inputL[c]*0.2f, lastOutputL, sampleRate, shape);
-            outputR[c] = applyADAAWaveFolding(inputR[c]*0.2f, lastOutputR, sampleRate, shape);
+            outputL[c] = folderL[c].process(inputL[c]*0.2f, shape, isSupersamplingEnabled) * 5.0f;
+            outputR[c] = folderR[c].process(inputR[c]*0.2f, shape, isSupersamplingEnabled) * 5.0f;
 
-            lastOutputL = outputL[c];
-            lastOutputR = outputR[c];
-
-            outputL[c] *= 5.0f;
-            outputR[c] *= 5.0f;
-
-            outputL[c] -= symmetry;
-            outputR[c] -= symmetry;
+            // Symmetry: the bias alone folds to a static offset, which is
+            // what the output carries at silence. Remove that (rather than
+            // the bias itself, which the folder does not pass through).
+            outputL[c] -= TatamiFolder::shapeValue(clamp(symmetry * densityLeft,  -200.f, 200.f) * 0.2f, shape) * 5.0f;
+            outputR[c] -= TatamiFolder::shapeValue(clamp(symmetry * densityRight, -200.f, 200.f) * 0.2f, shape) * 5.0f;
 
             // Undo compression after wavefolding:
-            if (compress > 0.01f){ //double check for div zero
-                outputL[c] = (outputL[c] - outputL[c] * (1 - compress)) / (compress * 5.0f / filteredEnvelopeL[c]);
-                outputR[c] = (outputR[c] - outputR[c] * (1 - compress)) / (compress * 5.0f / filteredEnvelopeR[c]);
-            }
+            outputL[c] /= compGainL;
+            outputR[c] /= compGainR;
 
             if (applyFilters){
                 outputL[c] = hpfL[c].process(outputL[c]);
                 outputR[c] = hpfR[c].process(outputR[c]);
             }
 
-            if (isSupersamplingEnabled) {
-                outputL[c] = shaperL[c].process(outputL[c]);
-                outputR[c] = shaperR[c].process(outputR[c]);
-            }
-
             // Non-finite recovery. The clamps below turn a NaN into +10V, which
             // hides it from the port but leaves it in the ADAA memory, the HPF
-            // delay lines, the oversampling shaper and the envelope follower --
+            // delay lines, the oversampling filters and the envelope follower --
             // the channel then sits at +10V for good. Check first, and rewind
             // the recursive state that produced it.
             if (!std::isfinite(outputL[c]) || !std::isfinite(outputR[c])) {
                 outputL[c] = outputR[c] = 0.f;
-                lastOutputL = lastOutputR = 0.f;
+                folderL[c].reset();       folderR[c].reset();
                 hpfL[c].reset();          hpfR[c].reset();
-                shaperL[c].reset();       shaperR[c].reset();
                 filteredEnvelopeL[c] = 0.f; filteredEnvelopeR[c] = 0.f;
                 envPeakL[c] = 0.f;          envPeakR[c] = 0.f;
             }
@@ -513,104 +602,13 @@ struct Tatami : Module {
         funcPhase += increment_factor;
         if (funcPhase >= 1.0f){ funcPhase =0.0f;}
         //Draw the wavefolding function
-        float functionVal = 0.0f;
         float functionX = funcPhase*20.0f - 10.0f;
-        if (shape_top == 0.0f) {
-            // If shape is 0, return logistic function
-            functionVal = scaledLogistic(functionX);
-        }
-        else if (shape_top <= 1.0f) {
-            // Morph between logistic and sin(x)
-            functionVal =  (scaledLogistic(functionX) * (1.f-shape_top)) + polySin(functionX)*shape_top;
-        }
-        else if (shape_top <= 2.0f) {
-            // Morph between sin(x) and sin(x^n)
-            float powerVal = 0.5f * (shape_top - 1.0f) + 1.0f;
-            float powerInput = sgn(functionX)*pow(fabs(functionX), powerVal);
-            float morphShape = shape_top-1.f;
-
-            functionVal =  (polySin(functionX) * (1.f-morphShape)) + (polySin(powerInput) * morphShape);
-        }
-        else {
-            // Morph between sin(x^2) and logistic
-            float powerInput = sgn(functionX)*pow(fabs(functionX), 1.5f);
-            float morphShape = shape_top-2.f;
-
-            functionVal =  (polySin(powerInput) * (1.f-morphShape)) + (scaledLogistic(functionX) * morphShape);
-        }
+        float functionVal = TatamiFolder::shapeValue(functionX, shape_top);
         int funcsampleIndex = static_cast<int>(funcPhase * 1024);
         if (funcsampleIndex < 0) funcsampleIndex = 0;
         else if (funcsampleIndex > 1023) funcsampleIndex = 1023;
         waveBuffers[1][funcsampleIndex] = functionVal*5.0f;
 
-    }
-
-    float applyADAAWaveFolding(float input, float lastInput, float sampleRate, float shape) {
-        float delta = input - lastInput;
-
-        if (fabs(delta) > 1e-6) {
-            if (shape == 0.0f) {
-                // Logistic function
-                return (logisticAntiderivative(input) - logisticAntiderivative(lastInput)) / delta;
-            }
-            else if (shape <= 1.0f) {
-                // Morph between logistic and sin(x) for 0 < shape <= 1
-                return ( (logisticAntiderivative(input)*(1.f-shape) - polyCos(input)*shape) -
-                         (logisticAntiderivative(lastInput)*(1.f-shape) - polyCos(lastInput)*shape) ) / delta;
-            }
-            else if (shape <= 2.0f) {
-                // Morph between sin(x) and sin(x^n) for 1 < shape <= 2
-                float powerVal = 0.5f * (shape - 1.0f) + 1.0f;
-                float powerInput = sgn(input)*pow(fabs(input), powerVal);
-                float powerLastInput = sgn(lastInput)*pow(fabs(lastInput), powerVal);
-                float morphShape = shape-1.f;
-
-                return (  (-polyCos(input) * (1.f-morphShape)  - polyCos(powerInput) * morphShape ) -
-                          (-polyCos(lastInput) * (1.f-morphShape) - polyCos(powerLastInput) * morphShape ) ) / delta;
-            }
-            else {
-                // Morph between sin(x^n) and logistic for 2 < shape <= 3
-                float powerInput = sgn(input)*pow(fabs(input), 1.5f);
-                float powerLastInput = sgn(lastInput)*pow(fabs(lastInput), 1.5f);
-                float morphShape = shape-2.f;
-
-                return ( (-polyCos(powerInput) * (1.f-morphShape) + logisticAntiderivative(input) * morphShape) -
-                         (-polyCos(powerLastInput) * (1.f-morphShape) + logisticAntiderivative(lastInput) * morphShape) ) / delta;
-            }
-        }
-        else {
-            if (shape == 0.0f) {
-                // If shape is 0, return logistic function
-                return scaledLogistic(input);
-            }
-            else if (shape <= 1.0f) {
-                // Morph between logistic and sin(x)
-                return (scaledLogistic(input) * (1.f-shape)) + polySin(input)*shape;
-            }
-            else if (shape <= 2.0f) {
-                // Morph between sin(x) and sin(x^n)
-                float powerVal = 0.5f * (shape - 1.0f) + 1.0f;
-                float powerInput = sgn(input)*pow(fabs(input), powerVal);
-                float morphShape = shape-1.f;
-
-                return (polySin(input) * (1.f-morphShape)) + (polySin(powerInput) * morphShape);
-            }
-            else {
-                // Morph between sin(x^2) and logistic
-                float powerInput = sgn(input)*pow(fabs(input), 1.5f);
-                float morphShape = shape-2.f;
-
-                return (polySin(powerInput) * (1.f-morphShape)) + (scaledLogistic(input) * morphShape);
-            }
-        }
-    }
-
-    float scaledLogistic(float x, float k = 2.0f) {
-        return 2.0f / (1.0f + exp(-k * x)) - 1.0f;
-    }
-
-    float logisticAntiderivative(float x, float k = 2.0f) {
-        return (2.0f / k) * log(1.0f + exp(k * x)) - x;
     }
 
 };
@@ -740,12 +738,12 @@ struct TatamiWidget : ModuleWidget {
         // Separator for visual grouping in the context menu
         menu->addChild(new MenuSeparator());
 
-        // 8x Supersampling menu item
+        // 2x oversampled folding menu item
         struct SupersamplingMenuItem : MenuItem {
             Tatami* TatamiModule;
 
             void onAction(const event::Action& e) override {
-                // Toggle the "8x Supersampling" mode
+                // Toggle 2x oversampled folding
                 TatamiModule->isSupersamplingEnabled = !TatamiModule->isSupersamplingEnabled;
             }
 
@@ -756,14 +754,10 @@ struct TatamiWidget : ModuleWidget {
             }
         };
 
-        // Create and configure the menu item
         SupersamplingMenuItem* supersamplingItem = new SupersamplingMenuItem();
-        supersamplingItem->text = "Enable 8x Supersampling";
+        supersamplingItem->text = "2x Oversampled Folding";
         supersamplingItem->TatamiModule = TatamiModule;
-
-        // Add the new item to the menu
         menu->addChild(supersamplingItem);
-
     }
 };
 

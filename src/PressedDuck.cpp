@@ -10,6 +10,7 @@
 ////////////////////////////////////////////////////////////
 
 #include "plugin.hpp"
+#include "SoftSat.h"
 #include <cmath>
 
 struct SecondOrderHPF {
@@ -315,8 +316,10 @@ struct PressedDuck : Module {
 
     // Previous INPUT to the ADAA saturator, needed for the difference quotient.
     // (Must be the previous input x[n-1], not the previous output.)
-    float lastAdaaInputL = 0.0f;
-    float lastAdaaInputR = 0.0f;
+    // Output saturator; see the mix stage. Its ceiling is set so that at the
+    // largest master volume (2x, then the 6.9 output scale) peaks reach 11.5 V.
+    static constexpr float MIX_SAT_CEILING = 11.5f / (6.9f * 2.f);
+    SoftSat mixSatL, mixSatR;
     float sideEnvelopeL = 0.0f;
     float sideEnvelopeR = 0.0f;
     float sideEnvelope = 0.0f;
@@ -385,6 +388,8 @@ struct PressedDuck : Module {
 
     PressedDuck() {
         config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
+        mixSatL.setCeiling(MIX_SAT_CEILING);
+        mixSatR.setCeiling(MIX_SAT_CEILING);
 
         // Configure volume and pan parameters for each channel
         configParam(VOLUME1_PARAM, 0.f, 2.f, 1.0f, "Channel 1 Volume");
@@ -592,8 +597,8 @@ struct PressedDuck : Module {
 			volTotalR = 0.0f;
 			distortTotalL = 0.0f;
 			distortTotalR = 0.0f;
-			lastAdaaInputL = 0.0f;   // this path skips the saturator, so don't keep stale history
-			lastAdaaInputR = 0.0f;
+			mixSatL.reset();   // this path skips the saturator, so don't keep stale history
+			mixSatR.reset();
 			outputs[AUDIO_OUTPUT_L].setVoltage(0.0f);
 			outputs[AUDIO_OUTPUT_R].setVoltage(0.0f);
 			return;
@@ -1032,21 +1037,10 @@ struct PressedDuck : Module {
 
 
         // Apply ADAA
-        float maxHeadRoom = 46.f; //1.314*35 exceeding this number results in strange wavefolding due to the polytanh bad fit beyond this point
-        mixL = clamp(mixL, -maxHeadRoom, maxHeadRoom);
-        mixR = clamp(mixR, -maxHeadRoom, maxHeadRoom);
-        // First-order ADAA needs the previous INPUT sample: (F(x[n]) - F(x[n-1])) / (x[n] - x[n-1]).
-        // This was passing the previous OUTPUT, so the difference quotient spanned two different
-        // signals. Aliasing suppression still mostly worked (y[n-1] tracks x[n-1] at low levels),
-        // but the stage lost level in a signal-dependent way: measured against the true saturator
-        // at A=1.0, -0.8 dB at 100 Hz where it should be exact, and -3.4 dB at 7 kHz against
-        // -0.7 dB for the corrected form.
-        float adaaInL = mixL / 35.f; //35 is 7x5v
-        float adaaInR = mixR / 35.f;
-        mixL = applyADAA(adaaInL, lastAdaaInputL, sampleRate);
-        mixR = applyADAA(adaaInR, lastAdaaInputR, sampleRate);
-        lastAdaaInputL = adaaInL;
-        lastAdaaInputR = adaaInR;
+        // Soft saturation on 35 V units. The master volume (up to 2x) and
+        // 6.9 follow, so the ceiling is set for 11.5 V out at master 2x.
+        mixL = mixSatL.process(mixL / 35.f);
+        mixR = mixSatR.process(mixR / 35.f);
 
         // Set outputs
         float masterVol = cachedMasterVol;
@@ -1090,25 +1084,6 @@ struct PressedDuck : Module {
 
     }
 
-    float applyADAA(float input, float lastInput, float sampleRate) {
-        float delta = input - lastInput;
-        if (fabs(delta) > 1e-6) {
-            return (antiderivative(input) - antiderivative(lastInput)) / delta;
-        } else {
-            return polyTanh(input);
-        }
-    }
-
-	float antiderivative(float x) {
-		float x2 = x * x;
-		return x2 * (0.5f - x2 * (1.0f/12.0f - x2 * (1.0f/45.0f - 17.0f/2520.0f * x2)));
-	}
-	
-	float polyTanh(float x) {
-		float x2 = x * x;
-		return x - x * x2 * (1.0f/3.0f - x2 * (2.0f/15.0f - 17.0f/315.0f * x2));
-	}
-	
 	float polySin(float x) {
 		float x2 = x * x;
 		return x - x * x2 * (1.0f/6.0f - x2 * (1.0f/120.0f - x2 / 5040.0f));

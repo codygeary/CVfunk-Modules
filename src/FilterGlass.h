@@ -14,6 +14,7 @@
 #include <vector>
 #include <algorithm>
 #include "rack.hpp"
+#include "SoftSat.h"
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Utility
@@ -131,43 +132,22 @@ struct GlassEnvFollower {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GlassADAADrive
-// Anti-derivative anti-aliased tanh saturator. Ported from ADAADrive in
-// FilterAulos.h (MIT). Applied to bowl output for harmonic richness.
+// Soft saturator applied to bowl output for harmonic richness (also Haze's wet
+// path): SoftSat (SoftSat.h) on volts / 10, scaled by 6.9 back to volts, so
+// small-signal gain is 0.69. setCeiling() takes the ceiling in output volts.
 //
-// Input expected in Rack voltage scale (~[-10..10]).
-// driveGain: ~0.3 (clean) to ~2.0 (saturated).
-// Output in [-10..10].
+// Input in Rack voltage scale. Output in [-10..10].
 // ─────────────────────────────────────────────────────────────────────────────
 struct GlassADAADrive {
-    float lastInput = 0.f;
+    SoftSat sat;
 
-    // Polynomial tanh approximation -- valid for |x| <= 1.
-    static float polyTanh(float x) {
-        float x2 = x * x;
-        return x - x * x2 * (1.f/3.f - x2 * (2.f/15.f - 17.f/315.f * x2));
-    }
-    // (F(input) - F(last)) / (input - last) for F = antiderivative of polyTanh,
-    // F = x^2/2 - x^4/12 + x^6/45 - 17x^8/2520, with the division done term
-    // by term: exact for any step, no cancellation noise near the peaks, no
-    // small-step fallback and no divide.
-    static float applyADAA(float input, float last) {
-        float sum  = input + last;
-        float prod = input * last;
-        float sq   = input * input + last * last;
-        return sum * (0.5f - sq * (1.f/12.f)
-                    + (sq * sq - prod * prod) * (1.f/45.f)
-                    - sq * (sq * sq - 2.f * prod * prod) * (17.f/2520.f));
-    }
-    // Clamp norm to [-1,1] before the polynomial so it stays in its valid range.
-    // tanh(x) for |x|>1 is already deep into saturation so clamping is correct.
+    // Output ceiling in volts, at the 6.9 output scale (default about 7.7 V).
+    void setCeiling(float ceilingV) { sat.setCeiling(ceilingV / 6.9f); }
+
     float process(float inV) {
-        float norm = rack::clamp(inV, -13.14f, 13.14f) / 10.f;
-        norm = rack::clamp(norm, -1.f, 1.f);
-        float out  = applyADAA(norm, lastInput);
-        lastInput  = norm;
-        return rack::clamp(out * 6.9f, -10.f, 10.f);
+        return rack::clamp(sat.process(inV * 0.1f) * 6.9f, -10.f, 10.f);
     }
-    void reset() { lastInput = 0.f; }
+    void reset() { sat.reset(); }
 };
 
 

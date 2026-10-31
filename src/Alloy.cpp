@@ -11,6 +11,7 @@
 
 #include "rack.hpp"
 #include "plugin.hpp"
+#include "SoftSat.h"
 using namespace rack;
 
 #include <vector>
@@ -215,8 +216,9 @@ struct Alloy : Module {
     bool strikeState[MAX_POLY] = {};
     float exciteEnv[MAX_POLY] = {};
     float exciteTime[MAX_POLY] = {};
-    float lastOutputL[MAX_POLY] = {};
-    float lastOutputR[MAX_POLY] = {};
+    // Output saturator per voice (SoftSat keeps the previous input; this used
+    // to store the previous output, which ADAA must not use).
+    SoftSat satL[MAX_POLY], satR[MAX_POLY];
 
     float lastInputL[MAX_POLY] = {};
     float lastInputR[MAX_POLY] = {};
@@ -355,25 +357,6 @@ struct Alloy : Module {
 
     float excitationSample() { return randf(); }
 
-    float applyADAA(float input, float lastInput) {
-        float delta = input - lastInput;
-        if (fabs(delta) > 1e-6) {
-            return (antiderivative(input) - antiderivative(lastInput)) / delta;
-        } else {
-            return polyTanh(input);
-        }
-    }
-
-    float antiderivative(float x) {
-        float x2 = x * x;
-        return x2 * (0.5f - x2 * (1.0f/12.0f - x2 * (1.0f/45.0f - 17.0f/2520.0f * x2)));
-    }
-    
-    float polyTanh(float x) {
-        float x2 = x * x;
-        return x - x * x2 * (1.0f/3.0f - x2 * (2.0f/15.0f - 17.0f/315.0f * x2));
-    }
-    
     float polySin(float x) {
         float x2 = x * x;
         return x - x * x2 * (1.0f/6.0f - x2 * (1.0f/120.0f - x2 / 5040.0f));
@@ -539,13 +522,8 @@ struct Alloy : Module {
                 outR += nodeOutputs[i] * polySin(M_PI_2 * pan);
             }
 
-            float maxHeadRoom = 13.14f;
-            outL = clamp(4.f * outL * overdrive[c], -maxHeadRoom, maxHeadRoom);
-            outR = clamp(4.f * outR * overdrive[c], -maxHeadRoom, maxHeadRoom);
-            outL = applyADAA(outL / 10.f, lastOutputL[c]);
-            outR = applyADAA(outR / 10.f, lastOutputR[c]);
-            lastOutputL[c] = outL;
-            lastOutputR[c] = outR;
+            outL = satL[c].process(4.f * outL * overdrive[c] * 0.1f);
+            outR = satR[c].process(4.f * outR * overdrive[c] * 0.1f);
 
             outL = clamp(outL * 6.9f, -12.f, 12.f); //volume actually ranges +- 5V at this stage.
             outR = clamp(outR * 6.9f, -12.f, 12.f);
